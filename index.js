@@ -27,7 +27,8 @@ const {
 } = require('./src/client');
 
 const _runMigration = async (action, dir, options = {}) => {
-  const workflow = new Workflow(migration);
+  // list the steps explicitly: without it every export of ./src/migration would be run as a step
+  const workflow = new Workflow(migration, ['init', 'run', 'end']);
   try {
     await workflow.start({
       task_key: 'migrate_logs',
@@ -70,5 +71,6 @@ module.exports = {
   createPool,
   createClient,
   createPromiseClient,
-  migrate: _runMigration
+  migrate: _runMigration,
+  migrateModules: migration.runModules
 };

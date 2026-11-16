@@ -737,3 +737,38 @@ export type MigrateOptions = {
  * @param options 
  */
 export function migrate(action: MigrateAction, dir: string, options?: MigrateOptions): Promise<void>;
+
+export type MigrationModule = {
+  /**
+   * recorded in the migration table, use the file name the migration has on disk
+   * so that the same migration is recognized by `migrate()` and the CLI
+   */
+  filename: string,
+  up?: (migration: MigrationInterface) => void | Promise<void>,
+  down?: (migration: MigrationInterface) => void | Promise<void>
+};
+
+export type MigrateModulesOptions = MigrateOptions & {
+  database: string
+};
+
+export type MigrateModulesResult = {
+  /** file names executed by this call, in execution order */
+  executed: string[],
+  /** file names left untouched: already migrated for `up`, not migrated for `down` */
+  skipped: string[]
+};
+
+/**
+ * migrate database with migration modules that are already loaded in memory,
+ * e.g. when the migration files are bundled into a single executable.
+ *
+ * - `up` runs the modules in the given order, `down` in reverse order
+ * - nothing is read from the file system (no directory scan, no `.connect.js`)
+ * - the connection is created for this call and closed before it returns
+ * - rejects with the original error when a migration fails
+ * @param action
+ * @param modules
+ * @param options
+ */
+export function migrateModules(action: MigrateAction, modules: MigrationModule[], options: MigrateModulesOptions): Promise<MigrateModulesResult>;

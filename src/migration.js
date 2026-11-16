@@ -1,6 +1,7 @@
 'use strict';
 
 const path = require('path');
+const mysqlPromise = require('mysql2/promise');
 const { _list, _exists } = require('@axiosleo/cli-tool/src/helper/fs');
 const { createClient, createPool, createPromiseClient } = require('./client');
 const { QueryHandler } = require('./operator');
@@ -400,9 +401,186 @@ async function end(context) {
   printer.yellow('Done').println(' ');
 }
 
+/**
+ * @param {{filename: string, up?: Function, down?: Function}[]} modules
+ */
+function _checkModules(modules) {
+  if (!Array.isArray(modules)) {
+    throw new Error('modules must be an array.');
+  }
+  const names = {};
+  modules.forEach((item, index) => {
+    if (!item || typeof item.filename !== 'string' || !item.filename.length) {
+      throw new Error(`modules[${index}].filename is required.`);
+    }
+    if (names[item.filename]) {
+      throw new Error(`Duplicate migration filename "${item.filename}".`);
+    }
+    names[item.filename] = true;
+  });
+}
+
+/**
+ * create the database and the migration table when they are missing
+ * @param {import('mysql2/promise').Connection} conn connection without a default database
+ * @param {string} database
+ * @param {string} taskKey
+ */
+async function _prepareModules(conn, database, taskKey) {
+  const handler = new QueryHandler(conn.connection);
+  const databaseName = mysqlPromise.escapeId(database);
+  if (!await handler.existDatabase(database)) {
+    printer.yellow('will create database ' + database).println().println();
+    await conn.query(`CREATE DATABASE ${databaseName} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
+  }
+  await conn.query(`USE ${databaseName}`);
+
+  if (await handler.existTable(taskKey, database)) {
+    printer.yellow('table ' + taskKey + ' already exists').println();
+    return;
+  }
+  printer.yellow('will create table ' + taskKey).println();
+  const builder = new ManageSQLBuilder({
+    operator: 'create',
+    target: 'table',
+    name: taskKey,
+    columns: migrationColumns
+  });
+  await conn.query(builder.sql);
+}
+
+/**
+ * execute one migration module and record it, in its own transaction
+ * @param {import('mysql2/promise').Connection} conn
+ * @param {{action: 'up'|'down', taskKey: string, file: string, queries: {sql: string, values?: any[]}[], debug?: boolean}} task
+ */
+async function _execModule(conn, task) {
+  const { action, taskKey, file } = task;
+  const transaction = new TransactionHandler(conn);
+  await transaction.begin();
+  try {
+    for (const query of task.queries) {
+      if (task.debug) {
+        debug.log(query.sql);
+      }
+      await transaction.query(query);
+    }
+    if (action === 'up') {
+      await transaction.table(taskKey).insert({
+        migration_key: taskKey,
+        filename: file,
+        created_at: new Date()
+      });
+    } else {
+      await transaction.table(taskKey)
+        .where('migration_key', taskKey)
+        .where('filename', file)
+        .delete();
+    }
+    await transaction.commit();
+  } catch (e) {
+    try {
+      await transaction.rollback();
+    } catch (err) {
+      // keep the original error
+    }
+    printer.red(`Failed migrate ${action}: `).yellow(file).println(' ');
+    throw e;
+  }
+  printer.green(`Success migrate ${action}: `).yellow(file).println(' ');
+}
+
+/**
+ * Run migrations from in-memory modules instead of a directory.
+ *
+ * Unlike the directory based migration, this
+ * - never reads the file system (no directory scan, no `.connect.js`)
+ * - uses its own connection and closes it before returning, so different
+ *   databases can be migrated one after another in the same process
+ * - throws when a migration fails
+ *
+ * @param {'up'|'down'|'UP'|'DOWN'} action
+ * @param {{filename: string, up?: Function, down?: Function}[]} modules
+ * @param {{host?: string, port?: number, user?: string, password?: string, database: string, debug?: boolean}} options
+ * @returns {Promise<{executed: string[], skipped: string[]}>}
+ */
+async function runModules(action, modules, options = {}) {
+  action = `${action}`.toLowerCase();
+  if (action !== 'up' && action !== 'down') {
+    throw new Error(`Unknown migration action ${action}.`);
+  }
+  _checkModules(modules);
+  if (!options.database) {
+    throw new Error('options.database is required.');
+  }
+  const taskKey = 'migrate_logs';
+  const list = action === 'down' ? modules.slice().reverse() : modules.slice();
+  const result = { executed: [], skipped: [] };
+
+  const conn = await mysqlPromise.createConnection({
+    host: options.host || 'localhost',
+    port: options.port || 3306,
+    user: options.user || 'root',
+    password: options.password || ''
+  });
+  try {
+    await _prepareModules(conn, options.database, taskKey);
+
+    const handler = new QueryHandler(conn.connection);
+    const rows = await handler.table(taskKey).select();
+    const migrated = {};
+    rows.forEach((row) => {
+      migrated[row.filename] = true;
+    });
+
+    // build every pending module before executing any of them
+    const queries = {};
+    const pending = [];
+    for (const item of list) {
+      const file = item.filename;
+      if (action === 'up' && migrated[file]) {
+        printer.yellow(`Migration file "${file}" has been migrated.`).println();
+        result.skipped.push(file);
+        continue;
+      }
+      if (action === 'down' && !migrated[file]) {
+        result.skipped.push(file);
+        continue;
+      }
+      if (typeof item[action] !== 'function') {
+        throw new Error(`Migration file "${file}" must have a function named ${action}.`);
+      }
+      queries[file] = [];
+      await item[action](_initMigration(file, queries));
+      pending.push(file);
+    }
+
+    for (const file of pending) {
+      await _execModule(conn, {
+        action,
+        taskKey,
+        file,
+        queries: queries[file],
+        debug: options.debug
+      });
+      result.executed.push(file);
+    }
+  } finally {
+    try {
+      await conn.end();
+    } catch (err) {
+      conn.destroy();
+    }
+  }
+  printer.yellow('Done').println(' ');
+  return result;
+}
+
 module.exports = {
   init,
   run,
   _initMigration,
-  end
+  end,
+  // not a workflow step, see the step list in index.js
+  runModules
 };
