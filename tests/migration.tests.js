@@ -1,7 +1,65 @@
 'use strict';
 
+const mm = require('mm');
+const mysqlPromise = require('mysql2/promise');
 let expect = null;
-const { _initMigration } = require('../src/migration');
+const { _initMigration, runModules } = require('../src/migration');
+
+/**
+ * fake mysql2/promise connection which records what runModules does with it
+ * @param {{databaseExists?: boolean, tableExists?: boolean, migrated?: string[], failOn?: string, error?: Error}} state
+ */
+function createFakeConnection(state = {}) {
+  const calls = { queries: [], executed: [], begin: 0, commit: 0, rollback: 0, end: 0 };
+  return {
+    calls,
+    // callback style connection used by QueryHandler
+    connection: {
+      query: (opt, callback) => {
+        if (opt.sql.indexOf('SCHEMATA') > -1) {
+          callback(null, [{ count: state.databaseExists === false ? 0 : 1 }]);
+        } else if (opt.sql.indexOf('TABLES') > -1) {
+          callback(null, [{ count: state.tableExists === false ? 0 : 1 }]);
+        } else {
+          callback(null, (state.migrated || []).map((filename) => ({ filename })));
+        }
+      }
+    },
+    query: async (sql) => {
+      calls.queries.push(sql);
+      return [{}];
+    },
+    execute: async (sql) => {
+      calls.executed.push(sql);
+      if (state.failOn && sql.indexOf(state.failOn) > -1) {
+        throw state.error;
+      }
+      return [{ affectedRows: 1, insertId: 1 }];
+    },
+    beginTransaction: async () => {
+      calls.begin++;
+    },
+    commit: async () => {
+      calls.commit++;
+    },
+    rollback: async () => {
+      calls.rollback++;
+    },
+    end: async () => {
+      calls.end++;
+    },
+    destroy: () => { }
+  };
+}
+
+async function catchError(promise) {
+  try {
+    await promise;
+  } catch (e) {
+    return e;
+  }
+  return null;
+}
 
 describe('migration test case', () => {
   before(async function () {
@@ -404,6 +462,133 @@ describe('migration test case', () => {
 
       expect(queries[file].length).to.be.equal(1);
       expect(queries[file][0].sql).to.be.equal('ALTER TABLE `orders` DROP FOREIGN KEY `fk_orders_user_id`');
+    });
+  });
+
+  describe('runModules method', () => {
+    const options = { host: '127.0.0.1', port: 3306, user: 'root', password: 'pwd', database: 'db_a' };
+    const createModules = () => [
+      {
+        filename: '001.users.js',
+        up: (migration) => migration.raw('CREATE TABLE `users` (`id` INT)'),
+        down: (migration) => migration.raw('DROP TABLE `users`')
+      },
+      {
+        filename: '002.orders.js',
+        up: async (migration) => migration.raw('CREATE TABLE `orders` (`id` INT)'),
+        down: async (migration) => migration.raw('DROP TABLE `orders`')
+      }
+    ];
+    let conn = null;
+    let connectOptions = null;
+    const useConnection = (state) => {
+      conn = createFakeConnection(state);
+      connectOptions = null;
+      mm(mysqlPromise, 'createConnection', async (opts) => {
+        connectOptions = opts;
+        return conn;
+      });
+    };
+
+    afterEach(() => {
+      mm.restore();
+    });
+
+    it('should reject invalid arguments before connecting', async () => {
+      useConnection();
+      let err = await catchError(runModules('sideways', createModules(), options));
+      expect(err.message).to.be.equal('Unknown migration action sideways.');
+
+      err = await catchError(runModules('up', {}, options));
+      expect(err.message).to.be.equal('modules must be an array.');
+
+      err = await catchError(runModules('up', [{ filename: '', up: () => { } }], options));
+      expect(err.message).to.be.equal('modules[0].filename is required.');
+
+      const modules = createModules();
+      modules[1].filename = modules[0].filename;
+      err = await catchError(runModules('up', modules, options));
+      expect(err.message).to.be.equal('Duplicate migration filename "001.users.js".');
+
+      err = await catchError(runModules('up', createModules(), { host: '127.0.0.1' }));
+      expect(err.message).to.be.equal('options.database is required.');
+
+      expect(connectOptions).to.be.equal(null);
+    });
+
+    it('should run pending modules in the given order and close the connection', async () => {
+      useConnection({ migrated: ['001.users.js'] });
+      const result = await runModules('UP', createModules(), options);
+
+      expect(result).to.be.deep.equal({ executed: ['002.orders.js'], skipped: ['001.users.js'] });
+      expect(connectOptions).to.be.deep.equal({ host: '127.0.0.1', port: 3306, user: 'root', password: 'pwd' });
+      expect(conn.calls.queries).to.be.deep.equal(['USE `db_a`']);
+      expect(conn.calls.executed.length).to.be.equal(3);
+      expect(conn.calls.executed[1]).to.be.equal('CREATE TABLE `orders` (`id` INT)');
+      expect(conn.calls.executed[2]).to.include('INSERT INTO `migrate_logs`');
+      expect(conn.calls.begin).to.be.equal(1);
+      expect(conn.calls.commit).to.be.equal(1);
+      expect(conn.calls.rollback).to.be.equal(0);
+      expect(conn.calls.end).to.be.equal(1);
+    });
+
+    it('should create the database and the migration table when they are missing', async () => {
+      useConnection({ databaseExists: false, tableExists: false });
+      const result = await runModules('up', [], options);
+
+      expect(result).to.be.deep.equal({ executed: [], skipped: [] });
+      expect(conn.calls.queries.length).to.be.equal(3);
+      expect(conn.calls.queries[0]).to.be.equal('CREATE DATABASE `db_a` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci');
+      expect(conn.calls.queries[1]).to.be.equal('USE `db_a`');
+      expect(conn.calls.queries[2]).to.include('CREATE TABLE `migrate_logs`');
+      expect(conn.calls.end).to.be.equal(1);
+    });
+
+    it('should run migrated modules in reverse order for down', async () => {
+      useConnection({ migrated: ['001.users.js', '002.orders.js'] });
+      const result = await runModules('down', createModules(), options);
+
+      expect(result).to.be.deep.equal({ executed: ['002.orders.js', '001.users.js'], skipped: [] });
+      const sqls = conn.calls.executed.filter((sql) => sql.indexOf('SET TRANSACTION') < 0);
+      expect(sqls.length).to.be.equal(4);
+      expect(sqls[0]).to.be.equal('DROP TABLE `orders`');
+      expect(sqls[1]).to.include('DELETE FROM `migrate_logs`');
+      expect(sqls[2]).to.be.equal('DROP TABLE `users`');
+      expect(sqls[3]).to.include('DELETE FROM `migrate_logs`');
+      expect(conn.calls.commit).to.be.equal(2);
+      expect(conn.calls.end).to.be.equal(1);
+    });
+
+    it('should skip modules which are not migrated for down', async () => {
+      useConnection({ migrated: ['001.users.js'] });
+      const result = await runModules('down', createModules(), options);
+
+      expect(result).to.be.deep.equal({ executed: ['001.users.js'], skipped: ['002.orders.js'] });
+    });
+
+    it('should throw the original error and stop when a migration fails', async () => {
+      const error = new Error('Table \'users\' already exists');
+      useConnection({ failOn: 'CREATE TABLE `users`', error });
+      const err = await catchError(runModules('up', createModules(), options));
+
+      expect(err).to.be.equal(error);
+      expect(conn.calls.rollback).to.be.equal(1);
+      expect(conn.calls.commit).to.be.equal(0);
+      expect(conn.calls.end).to.be.equal(1);
+      expect(conn.calls.executed.some((sql) => sql.indexOf('INSERT INTO `migrate_logs`') > -1)).to.be.equal(false);
+      expect(conn.calls.executed.some((sql) => sql.indexOf('`orders`') > -1)).to.be.equal(false);
+    });
+
+    it('should not execute anything when a pending module has no function for the action', async () => {
+      useConnection();
+      const modules = createModules();
+      delete modules[1].up;
+      const err = await catchError(runModules('up', modules, options));
+
+      expect(err.message).to.be.equal('Migration file "002.orders.js" must have a function named up.');
+      expect(conn.calls.executed.length).to.be.equal(0);
+      expect(conn.calls.begin).to.be.equal(0);
+      expect(conn.calls.end).to.be.equal(1);
     });
   });
 });

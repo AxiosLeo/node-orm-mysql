@@ -19,7 +19,7 @@
     "test-cov": "nyc -r=lcov -r=html -r=text -r=json mocha -t 10000 -R spec tests/*.tests.js",
     "test-one": "mocha --reporter spec --timeout 3000 ",
     "build": "DEPLOY_ENV=prod bun build ./index.js --compile --outfile dist/orm-mysql",
-    "feature-test": "node tests/transaction.ft.js",
+    "feature-test": "node tests/transaction.ft.js && node tests/migration-modules.ft.js",
     "setup-feature-db": "node tests/setup-feature-db.js",
     "feature-test:local": "docker compose up -d && sleep 10 && npm run setup-feature-db && npm run feature-test && docker compose down",
     "ci": "npm run lint && npm run test-cov",
