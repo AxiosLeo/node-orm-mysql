@@ -214,14 +214,22 @@ function _initMigration(file, queries = {}) {
 
   Object.defineProperty(migration, 'createIndex', {
     value: function (table, columns, options = {}) {
-      _assign(options, {
+      let name = options.indexName;
+      if (!name) {
+        if (Array.isArray(columns) && columns.some((column) => typeof column !== 'string')) {
+          throw new Error('indexName is required when an index key part is an expression.');
+        }
+        name = 'idx_' + table + '_' + columns.join('_');
+      }
+      // copy: the same options object is often reused for the next index
+      const builder = new ManageSQLBuilder({
+        ...options,
         operator: 'create',
         target: 'index',
-        name: options.indexName ? options.indexName : 'idx_' + table + '_' + columns.join('_'),
+        name,
         table,
         columns
       });
-      const builder = new ManageSQLBuilder(options);
       queries[file].push({ sql: builder.sql, values: builder.values });
     }, ...baseAttr
   });

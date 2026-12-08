@@ -555,6 +555,8 @@ interface ColumnItem {
   type: FieldType,
   length?: number,
   precision?: number,
+  /** written as `COLLATE <collate>` right after the type, for example `utf8mb4_bin` */
+  collate?: string,
   unsigned?: boolean,
   allowNull?: boolean,
   default?: string | number | boolean | null | 'timestamp',
@@ -583,6 +585,8 @@ interface ColumnItem {
 
 interface CreateColumnOptions {
   length?: number,
+  /** written as `COLLATE <collate>` right after the type, for example `utf8mb4_bin` */
+  collate?: string,
   unsigned?: boolean,
   allowNull?: boolean,
   default?: string | number | boolean | null | 'timestamp',
@@ -630,6 +634,8 @@ export declare class MigrationInterface {
    */
   createColumn(columnName: string, columnType: FieldType, tableName: string, options?: {
     length?: number,
+    /** written as `COLLATE <collate>` right after the type, for example `utf8mb4_bin` */
+    collate?: string,
     unsigned?: boolean,
     allowNull?: boolean,
     default?: string | number | boolean | null | 'timestamp',
@@ -651,7 +657,17 @@ export declare class MigrationInterface {
     type: FieldType,
   } & CreateColumnOptions): void;
 
-  createIndex(tableName: string, columns: string[], options?: {
+  /**
+   * @param tableName
+   * @param columns column names (`'name'` or `'name desc'`), or `{ expr, order }` for an expression key part.
+   * The expression is written as given, wrapped in parentheses. Expression key parts need MySQL 8.0.13 or newer.
+   * @param options the default index name is `idx_<table>_<columns joined by _>`;
+   * `indexName` is required when a key part is an expression. Drop such an index with `dropIndexWithName`.
+   */
+  createIndex(tableName: string, columns: Array<string | {
+    expr: string,
+    order?: 'asc' | 'desc'
+  }>, options?: {
     indexName?: string,
     unique?: boolean,
     fulltext?: boolean,

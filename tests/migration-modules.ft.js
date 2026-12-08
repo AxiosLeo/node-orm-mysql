@@ -271,9 +271,9 @@ async function test5_cliInterop() {
   }
 }
 
-// 测试场景 6: createTable 的排序规则、主键和 CHECK
+// 测试场景 6: 排序规则、主键、CHECK 和表达式索引
 async function test6_createTableSql() {
-  section('测试场景 6: createTable 的排序规则、主键和 CHECK');
+  section('测试场景 6: 排序规则、主键、CHECK 和表达式索引');
 
   const modules = [{
     filename: '001.ddl.js',
@@ -296,8 +296,41 @@ async function test6_createTableSql() {
       }, {
         collate: 'utf8mb4_unicode_ci'
       });
+      migration.createTable('invites', {
+        id: { type: 'int', primaryKey: true, autoIncrement: true },
+        team_id: { type: 'int', allowNull: false },
+        phone_lookup: { type: 'varchar', length: 64, allowNull: false },
+        status: {
+          type: 'varchar',
+          length: 16,
+          allowNull: false,
+          collate: 'utf8mb4_bin',
+          check: 'status IN (\'pending\', \'accepted\', \'revoked\')'
+        }
+      });
+      migration.createIndex(
+        'invites',
+        ['team_id', { expr: 'IF(status = \'pending\', phone_lookup, NULL)' }],
+        { unique: true, indexName: 'uniq_invites_pending_phone' }
+      );
+      // 列排序规则在 ADD COLUMN 和 MODIFY COLUMN 里也要能执行
+      migration.addColumn('invites', 'role', {
+        type: 'varchar',
+        length: 16,
+        allowNull: false,
+        default: 'member',
+        collate: 'utf8mb4_bin'
+      });
+      migration.changeColumn('labeled', 'name', {
+        type: 'varchar',
+        length: 32,
+        allowNull: false,
+        collate: 'utf8mb4_bin'
+      });
     },
     down: (migration) => {
+      migration.dropIndexWithName('invites', 'uniq_invites_pending_phone');
+      migration.dropTable('invites');
       migration.dropTable('labeled');
       migration.dropTable('membership');
     }
@@ -353,7 +386,11 @@ async function test6_createTableSql() {
     'SELECT CONSTRAINT_NAME AS name FROM information_schema.CHECK_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = ? ORDER BY CONSTRAINT_NAME',
     [DB_D]
   );
-  assert.deepStrictEqual(checkRows.map((row) => row.name), ['chk_membership_ids', 'chk_membership_role']);
+  assert.deepStrictEqual(checkRows.map((row) => row.name), [
+    'chk_invites_status',
+    'chk_membership_ids',
+    'chk_membership_role'
+  ]);
 
   await admin.query(
     `INSERT INTO \`${DB_D}\`.\`membership\` (\`account_id\`, \`org_id\`, \`role\`) VALUES (1, 2, 'admin')`
@@ -373,6 +410,67 @@ async function test6_createTableSql() {
   assert.strictEqual(rejected[0] && rejected[0].code, 'ER_CHECK_CONSTRAINT_VIOLATED');
   assert.strictEqual(rejected[1] && rejected[1].code, 'ER_CHECK_CONSTRAINT_VIOLATED');
   success('CHECK 约束已生效，违反约束的插入被拒绝');
+
+  const [columnRows] = await admin.query(
+    'SELECT TABLE_NAME AS table_name, COLUMN_NAME AS column_name, COLLATION_NAME AS collation FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME IN (\'invites\', \'labeled\')',
+    [DB_D]
+  );
+  const columnCollation = (table, column) => {
+    const row = columnRows.find((item) => item.table_name === table && item.column_name === column);
+    assert.ok(row, `missing column ${table}.${column}`);
+    return row.collation;
+  };
+  assert.strictEqual(columnCollation('invites', 'status'), 'utf8mb4_bin');
+  assert.strictEqual(columnCollation('invites', 'role'), 'utf8mb4_bin');
+  assert.strictEqual(columnCollation('labeled', 'name'), 'utf8mb4_bin');
+  assert.strictEqual(columnCollation('invites', 'phone_lookup'), charsetDefault);
+  success(`列排序规则 utf8mb4_bin 在建表、加列、改列里都已生效，未指定的列为 ${charsetDefault}`);
+
+  const [inviteIndexes] = await admin.query(
+    'SELECT INDEX_NAME AS name, SEQ_IN_INDEX AS seq, COLUMN_NAME AS column_name, EXPRESSION AS expression, NON_UNIQUE AS non_unique FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = \'invites\' ORDER BY INDEX_NAME, SEQ_IN_INDEX',
+    [DB_D]
+  );
+  assert.deepStrictEqual(inviteIndexes.map((row) => `${row.name}:${row.seq}:${row.column_name}:${row.non_unique}`), [
+    'PRIMARY:1:id:0',
+    'uniq_invites_pending_phone:1:team_id:0',
+    'uniq_invites_pending_phone:2:null:0'
+  ]);
+  assert.ok(`${inviteIndexes[2].expression}`.indexOf('phone_lookup') > -1,
+    `expression key part was stored as ${inviteIndexes[2].expression}`);
+  success('表达式唯一索引已建立，第二个键是表达式');
+
+  const insertInvite = async (teamId, phone, status) => {
+    try {
+      await admin.query(
+        `INSERT INTO \`${DB_D}\`.\`invites\` (\`team_id\`, \`phone_lookup\`, \`status\`) VALUES (?, ?, ?)`,
+        [teamId, phone, status]
+      );
+      return 'ok';
+    } catch (err) {
+      return err.code;
+    }
+  };
+  assert.strictEqual(await insertInvite(1, '13800000000', 'pending'), 'ok');
+  assert.strictEqual(await insertInvite(1, '13800000000', 'pending'), 'ER_DUP_ENTRY');
+  success('同一团队同一手机号的第二条 pending 被唯一索引拒绝');
+
+  assert.strictEqual(await insertInvite(1, '13800000000', 'accepted'), 'ok');
+  assert.strictEqual(await insertInvite(1, '13800000000', 'accepted'), 'ok');
+  assert.strictEqual(await insertInvite(1, '13800000000', 'revoked'), 'ok');
+  assert.strictEqual(await insertInvite(2, '13800000000', 'pending'), 'ok');
+  assert.strictEqual(await insertInvite(1, '13900000000', 'pending'), 'ok');
+  assert.strictEqual(await countOf(DB_D, 'invites'), 6);
+  success('非 pending 的重复记录、其他团队或其他手机号的 pending 可以写入');
+
+  // status 是 utf8mb4_bin，CHECK 里的比较区分大小写
+  assert.strictEqual(await insertInvite(3, '13800000000', 'PENDING'), 'ER_CHECK_CONSTRAINT_VIOLATED');
+  assert.strictEqual(await insertInvite(3, '13800000000', 'unknown'), 'ER_CHECK_CONSTRAINT_VIOLATED');
+  success('utf8mb4_bin 列上的 CHECK 区分大小写，非法 status 被拒绝');
+
+  const down = await migrateModules('down', modules, optionsFor(DB_D));
+  assert.deepStrictEqual(down.executed, ['001.ddl.js']);
+  assert.deepStrictEqual(await tablesOf(DB_D), ['migrate_logs']);
+  success('dropIndexWithName 可以删除表达式索引');
 }
 
 // 测试场景 7: 调用结束后没有残留连接
@@ -402,7 +500,7 @@ async function runAllTests() {
     { name: '测试场景 3: 迁移失败时调用方收到异常', fn: test3_failure },
     { name: '测试场景 4: down 反序执行', fn: test4_down },
     { name: '测试场景 5: 与命令行目录方式交替使用', fn: test5_cliInterop },
-    { name: '测试场景 6: createTable 的排序规则、主键和 CHECK', fn: test6_createTableSql },
+    { name: '测试场景 6: 排序规则、主键、CHECK 和表达式索引', fn: test6_createTableSql },
     { name: '测试场景 7: 调用结束后没有残留连接', fn: test7_noConnectionLeft }
   ];
 

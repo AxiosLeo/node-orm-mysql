@@ -18,14 +18,21 @@
 
 - **A `collate` option passed to `createTable` is now applied.** It used to be ignored. The default SQL is unchanged: `DEFAULT CHARSET=utf8mb4` with no `COLLATE` clause.
 
+- **A `collate` option on a column is now applied.** It used to be ignored. `createTable`, `createColumn`, `addColumn` and `changeColumn` write `COLLATE <collate>` right after the column type.
+
 ### Added
 
 - `createTable` accepts `collate`. When set, the statement ends with `COLLATE <collate>`, for example `{ collate: 'utf8mb4_unicode_ci' }`.
+- Columns accept `collate`, for example `{ type: 'varchar', length: 16, collate: 'utf8mb4_bin' }`.
 - `createTable` writes CHECK constraints from a column `check` (`'expr'` or `{ name, expr }`, default name `chk_<table>_<column>`) and from table-level `checks: [{ name, expr }]`. MySQL enforces them starting with 8.0.16, and the name must be unique in the database.
+- `createIndex` accepts `{ expr, order }` as a key part and writes it as an expression in parentheses, for example `createIndex('invites', ['team_id', { expr: "IF(status = 'pending', phone_lookup, NULL)" }], { unique: true, indexName: 'uniq_invites_pending_phone' })`. Expression key parts need MySQL 8.0.13 or newer. `indexName` is required for such an index; drop it with `dropIndexWithName`.
+- AI skills: new `migrations.md` covering migration files, the CLI, `migrateModules`, `createTable` and `createIndex`.
 
 ### Fixed
 
 - `migration.createTable` no longer writes `name`, `columns` and the builder fields back into the options object you pass in. Reusing one options object for two tables used to make the second table carry the first table's columns.
+- `migration.createIndex` no longer writes into the options object you pass in either. Reusing one options object used to leave columns of the previous index in the next one when it had fewer columns.
+- `skills --install=claude` now also appends `pagination.md`. The Cursor and Windsurf targets already copied it but did not list it.
 
 ## 0.15.2 (2026-06-12)
 
