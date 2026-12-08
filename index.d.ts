@@ -568,6 +568,16 @@ interface ColumnItem {
     column: string,
     onDelete?: CascadeType,
     onUpdate?: CascadeType
+  },
+  /**
+   * CHECK expression, or `{ name, expr }`.
+   * Honored only by createTable. createColumn, addColumn and changeColumn throw when `check` is set.
+   * MySQL enforces CHECK starting with 8.0.16, and the constraint name must be unique in the database.
+   * The default name is `chk_<table>_<column>`.
+   */
+  check?: string | {
+    name?: string,
+    expr: string
   }
 }
 
@@ -591,13 +601,24 @@ interface CreateIndexOptions {
 export declare class MigrationInterface {
 
   /**
-   * @param tableName 
-   * @param columns 
-   * @param options default engine is InnoDB; default charset is utf8mb4
+   * @param tableName
+   * @param columns columns with `primaryKey: true` form one PRIMARY KEY, in field order
+   * @param options default engine is InnoDB; default charset is utf8mb4.
+   * Without `collate`, no COLLATE clause is written and MySQL uses the default collation of the charset
+   * (`utf8mb4_0900_ai_ci` on MySQL 8.0).
+   * Column `check` and `options.checks` render CHECK constraints. MySQL enforces them starting with 8.0.16,
+   * and each constraint name must be unique in the database.
    */
   createTable(tableName: string, columns: Record<string, ColumnItem>, options?: {
     engine?: 'InnoDB' | 'MyISAM' | 'MEMORY',
-    charset?: string
+    charset?: string,
+    /** appended as `COLLATE <collate>` when set, for example `utf8mb4_unicode_ci` */
+    collate?: string,
+    /** table-level CHECK constraints; `name` is required and must be unique in the database */
+    checks?: Array<{
+      name: string,
+      expr: string
+    }>
   }): void;
 
   /**

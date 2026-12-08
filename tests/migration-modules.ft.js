@@ -20,7 +20,8 @@ const baseName = process.env.MYSQL_DB || 'feature_tests';
 const DB_A = `${baseName}_mm_a`;
 const DB_B = `${baseName}_mm_b`;
 const DB_C = `${baseName}_mm_c`;
-const databases = [DB_A, DB_B, DB_C];
+const DB_D = `${baseName}_mm_d`;
+const databases = [DB_A, DB_B, DB_C, DB_D];
 
 const colors = {
   reset: '\x1b[0m',
@@ -270,14 +271,119 @@ async function test5_cliInterop() {
   }
 }
 
-// 测试场景 6: 调用结束后没有残留连接
-async function test6_noConnectionLeft() {
-  section('测试场景 6: 调用结束后没有残留连接');
+// 测试场景 6: createTable 的排序规则、主键和 CHECK
+async function test6_createTableSql() {
+  section('测试场景 6: createTable 的排序规则、主键和 CHECK');
+
+  const modules = [{
+    filename: '001.ddl.js',
+    up: (migration) => {
+      migration.createTable('membership', {
+        account_id: { type: 'int', allowNull: false, primaryKey: true },
+        org_id: { type: 'int', allowNull: false, primaryKey: true },
+        role: {
+          type: 'varchar',
+          length: 16,
+          allowNull: false,
+          check: '`role` IN (\'admin\',\'user\')'
+        }
+      }, {
+        checks: [{ name: 'chk_membership_ids', expr: '`account_id` <> `org_id`' }]
+      });
+      migration.createTable('labeled', {
+        id: { type: 'int', allowNull: false, primaryKey: true },
+        name: { type: 'varchar', length: 32, allowNull: false }
+      }, {
+        collate: 'utf8mb4_unicode_ci'
+      });
+    },
+    down: (migration) => {
+      migration.dropTable('labeled');
+      migration.dropTable('membership');
+    }
+  }];
+
+  const res = await migrateModules('up', modules, optionsFor(DB_D));
+  assert.deepStrictEqual(res.executed, ['001.ddl.js']);
+
+  const [schemaRows] = await admin.query(
+    'SELECT DEFAULT_COLLATION_NAME AS name FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?',
+    [DB_D]
+  );
+  const [charsetRows] = await admin.query(
+    'SELECT DEFAULT_COLLATE_NAME AS name FROM information_schema.CHARACTER_SETS WHERE CHARACTER_SET_NAME = \'utf8mb4\''
+  );
+  const [tableRows] = await admin.query(
+    'SELECT TABLE_NAME AS name, TABLE_COLLATION AS collation FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME IN (\'membership\', \'labeled\')',
+    [DB_D]
+  );
+  const collationOf = (name) => {
+    const row = tableRows.find((item) => item.name === name);
+    assert.ok(row, `missing table ${name}`);
+    return row.collation;
+  };
+  const schemaCollation = schemaRows[0].name;
+  const charsetDefault = charsetRows[0].name;
+  assert.strictEqual(schemaCollation, 'utf8mb4_unicode_ci');
+  assert.notStrictEqual(charsetDefault, 'utf8mb4_unicode_ci',
+    `utf8mb4 default collation was ${charsetDefault}; MySQL 8 was expected to default to utf8mb4_0900_ai_ci`);
+  assert.strictEqual(collationOf('membership'), charsetDefault,
+    `membership collation ${collationOf('membership')} did not follow the utf8mb4 default ${charsetDefault} (database is ${schemaCollation})`);
+  assert.strictEqual(collationOf('labeled'), 'utf8mb4_unicode_ci');
+  success(`默认表排序规则 ${charsetDefault}，显式 collate 为 utf8mb4_unicode_ci`);
+
+  const [membershipIndexes] = await admin.query(
+    'SELECT INDEX_NAME AS name, SEQ_IN_INDEX AS seq, COLUMN_NAME AS column_name FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = \'membership\' ORDER BY INDEX_NAME, SEQ_IN_INDEX',
+    [DB_D]
+  );
+  assert.deepStrictEqual(membershipIndexes.map((row) => `${row.name}:${row.seq}:${row.column_name}`), [
+    'PRIMARY:1:account_id',
+    'PRIMARY:2:org_id'
+  ]);
+  const [labeledIndexes] = await admin.query(
+    'SELECT INDEX_NAME AS name, SEQ_IN_INDEX AS seq, COLUMN_NAME AS column_name FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = \'labeled\' ORDER BY INDEX_NAME, SEQ_IN_INDEX',
+    [DB_D]
+  );
+  assert.deepStrictEqual(labeledIndexes.map((row) => `${row.name}:${row.seq}:${row.column_name}`), [
+    'PRIMARY:1:id'
+  ]);
+  success('主键列只有 PRIMARY，复合主键顺序与字段顺序一致');
+
+  const [checkRows] = await admin.query(
+    'SELECT CONSTRAINT_NAME AS name FROM information_schema.CHECK_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = ? ORDER BY CONSTRAINT_NAME',
+    [DB_D]
+  );
+  assert.deepStrictEqual(checkRows.map((row) => row.name), ['chk_membership_ids', 'chk_membership_role']);
+
+  await admin.query(
+    `INSERT INTO \`${DB_D}\`.\`membership\` (\`account_id\`, \`org_id\`, \`role\`) VALUES (1, 2, 'admin')`
+  );
+  const rejected = [];
+  for (const values of [[1, 2, 'guest'], [3, 3, 'admin']]) {
+    try {
+      await admin.query(
+        `INSERT INTO \`${DB_D}\`.\`membership\` (\`account_id\`, \`org_id\`, \`role\`) VALUES (?, ?, ?)`,
+        values
+      );
+      rejected.push(null);
+    } catch (err) {
+      rejected.push(err);
+    }
+  }
+  assert.strictEqual(rejected[0] && rejected[0].code, 'ER_CHECK_CONSTRAINT_VIOLATED');
+  assert.strictEqual(rejected[1] && rejected[1].code, 'ER_CHECK_CONSTRAINT_VIOLATED');
+  success('CHECK 约束已生效，违反约束的插入被拒绝');
+}
+
+// 测试场景 7: 调用结束后没有残留连接
+async function test7_noConnectionLeft() {
+  section('测试场景 7: 调用结束后没有残留连接');
 
   let left = -1;
   for (let i = 0; i < 20 && left !== 0; i++) {
+    const marks = databases.map(() => '?').join(', ');
     const [rows] = await admin.query(
-      'SELECT COUNT(*) AS c FROM information_schema.PROCESSLIST WHERE DB IN (?, ?, ?)',
+      `SELECT COUNT(*) AS c FROM information_schema.PROCESSLIST WHERE DB IN (${marks})`,
       databases
     );
     left = rows[0].c;
@@ -296,7 +402,8 @@ async function runAllTests() {
     { name: '测试场景 3: 迁移失败时调用方收到异常', fn: test3_failure },
     { name: '测试场景 4: down 反序执行', fn: test4_down },
     { name: '测试场景 5: 与命令行目录方式交替使用', fn: test5_cliInterop },
-    { name: '测试场景 6: 调用结束后没有残留连接', fn: test6_noConnectionLeft }
+    { name: '测试场景 6: createTable 的排序规则、主键和 CHECK', fn: test6_createTableSql },
+    { name: '测试场景 7: 调用结束后没有残留连接', fn: test7_noConnectionLeft }
   ];
 
   let passed = 0;
@@ -346,6 +453,7 @@ module.exports = {
   test3_failure,
   test4_down,
   test5_cliInterop,
-  test6_noConnectionLeft,
+  test6_createTableSql,
+  test7_noConnectionLeft,
   runAllTests
 };

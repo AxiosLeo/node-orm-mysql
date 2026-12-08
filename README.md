@@ -97,6 +97,24 @@ const { executed, skipped } = await migrateModules("up", modules, {
 
 `up` runs the modules in the given order, `down` in reverse order. Each call opens its own connection and closes it before returning, so several databases can be migrated one after another in the same process. It rejects with the original error when a migration fails; migrations before the failing one stay applied and recorded.
 
+Inside `up`, `createTable` can declare a composite primary key, CHECK constraints (enforced on MySQL 8.0.16 and newer), and a collation. Without `collate` the statement only sets `DEFAULT CHARSET=utf8mb4`, so MySQL 8.0 uses `utf8mb4_0900_ai_ci`.
+
+```javascript
+migration.createTable("membership", {
+  account_id: { type: "int", allowNull: false, primaryKey: true },
+  org_id: { type: "int", allowNull: false, primaryKey: true },
+  role: {
+    type: "varchar",
+    length: 16,
+    allowNull: false,
+    check: "`role` IN ('admin','user')"
+  }
+}, {
+  collate: "utf8mb4_unicode_ci",
+  checks: [{ name: "chk_membership_ids", expr: "`account_id` <> `org_id`" }]
+});
+```
+
 ## AI Skills
 
 This project ships with AI Skills that teach AI coding assistants how to use this library correctly. You can install them with a single command:
