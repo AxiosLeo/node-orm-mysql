@@ -97,7 +97,7 @@ const { executed, skipped } = await migrateModules("up", modules, {
 
 `up` runs the modules in the given order, `down` in reverse order. Each call opens its own connection and closes it before returning, so several databases can be migrated one after another in the same process. It rejects with the original error when a migration fails; migrations before the failing one stay applied and recorded.
 
-Inside `up`, `createTable` can declare a composite primary key, CHECK constraints (enforced on MySQL 8.0.16 and newer), and a collation. Without `collate` the statement only sets `DEFAULT CHARSET=utf8mb4`, so MySQL 8.0 uses `utf8mb4_0900_ai_ci`.
+Inside `up`, `createTable` can declare a composite primary key, CHECK constraints (enforced on MySQL 8.0.16 and newer), and a collation for the table or for a single column. Without `collate` the statement only sets `DEFAULT CHARSET=utf8mb4`, so MySQL 8.0 uses `utf8mb4_0900_ai_ci`.
 
 ```javascript
 migration.createTable("membership", {
@@ -107,12 +107,23 @@ migration.createTable("membership", {
     type: "varchar",
     length: 16,
     allowNull: false,
+    collate: "utf8mb4_bin",
     check: "`role` IN ('admin','user')"
   }
 }, {
   collate: "utf8mb4_unicode_ci",
   checks: [{ name: "chk_membership_ids", expr: "`account_id` <> `org_id`" }]
 });
+```
+
+A key part of `createIndex` can be an expression (MySQL 8.0.13 and newer); `indexName` is required for such an index. The index below allows one `pending` invite per team and phone, and any number of invites in another status:
+
+```javascript
+migration.createIndex(
+  "invites",
+  ["team_id", { expr: "IF(status = 'pending', phone_lookup, NULL)" }],
+  { unique: true, indexName: "uniq_invites_pending_phone" }
+);
 ```
 
 ## AI Skills
@@ -148,7 +159,9 @@ npx @axiosleo/orm-mysql skills --uninstall=windsurf
 | `query-building.md` | table, attr, join, orderBy, limit, groupBy |
 | `where-conditions.md` | where, whereIn, whereLike, whereBetween |
 | `crud-operations.md` | select, find, insert, update, delete, incrBy |
+| `pagination.md` | count and select on the same builder |
 | `transactions.md` | beginTransaction, isolation levels, row locking |
+| `migrations.md` | migration files, CLI and migrateModules, createTable, createIndex |
 
 ### Manual Installation
 

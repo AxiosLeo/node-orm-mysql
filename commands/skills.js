@@ -10,7 +10,9 @@ const SKILL_FILES = [
   'query-building.md',
   'where-conditions.md',
   'crud-operations.md',
+  'pagination.md',
   'transactions.md',
+  'migrations.md',
 ];
 
 const SUPPORTED_TARGETS = ['cursor', 'claude', 'windsurf'];

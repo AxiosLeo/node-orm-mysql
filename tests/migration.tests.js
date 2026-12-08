@@ -239,6 +239,40 @@ describe('migration test case', () => {
     });
   });
 
+  describe('createIndex method', () => {
+    it('does not write back into the shared options', () => {
+      const queries = {};
+      const file = 'test_migration.js';
+      queries[file] = [];
+      const migrationObj = _initMigration(file, queries);
+      const options = { unique: true };
+
+      migrationObj.createIndex('t', ['a', 'b'], options);
+      migrationObj.createIndex('t', ['c'], options);
+
+      expect(options).to.deep.equal({ unique: true });
+      expect(queries[file][0].sql).to.be.equal('CREATE UNIQUE INDEX `idx_t_a_b` ON `t` (`a`, `b`) VISIBLE');
+      expect(queries[file][1].sql).to.be.equal('CREATE UNIQUE INDEX `idx_t_c` ON `t` (`c`) VISIBLE');
+    });
+
+    it('requires indexName when a key part is an expression', () => {
+      const queries = {};
+      const file = 'test_migration.js';
+      queries[file] = [];
+      const migrationObj = _initMigration(file, queries);
+      const columns = ['team_id', { expr: 'IF(status = \'pending\', phone_lookup, NULL)' }];
+
+      expect(() => migrationObj.createIndex('invites', columns, { unique: true }))
+        .to.throw('indexName is required when an index key part is an expression.');
+      expect(queries[file].length).to.be.equal(0);
+
+      migrationObj.createIndex('invites', columns, { unique: true, indexName: 'uniq_invites_pending_phone' });
+      expect(queries[file][0].sql).to.be.equal(
+        'CREATE UNIQUE INDEX `uniq_invites_pending_phone` ON `invites` (`team_id`, (IF(status = \'pending\', phone_lookup, NULL))) VISIBLE'
+      );
+    });
+  });
+
   describe('raw method', () => {
     it('should add raw SQL to queries', () => {
       const queries = {};

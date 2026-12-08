@@ -1,6 +1,6 @@
 ---
 name: orm-mysql-usage
-description: Build MySQL queries, perform CRUD operations, and manage transactions using @axiosleo/orm-mysql. Use when writing database queries, building where conditions, inserting/updating/deleting rows, managing transactions, or working with the ORM query builder in this project.
+description: Build MySQL queries, perform CRUD operations, manage transactions, and write schema migrations using @axiosleo/orm-mysql. Use when writing database queries, building where conditions, inserting/updating/deleting rows, managing transactions, writing or running migrations (createTable, createIndex, primary keys, CHECK constraints, collations), or working with the ORM query builder in this project.
 ---
 
 # @axiosleo/orm-mysql Usage Guide
@@ -127,6 +127,7 @@ console.log(builder.values); // [18]
 | CRUD operations (select, find, count, insert, update, delete, incrBy, upsertRow) | [crud-operations.md](crud-operations.md) |
 | Pagination (reuse the same builder for count() and select(), avoid duplicated where clauses) | [pagination.md](pagination.md) |
 | Transactions (beginTransaction, commit, rollback, FOR UPDATE) | [transactions.md](transactions.md) |
+| Migrations (migration files, CLI and migrateModules, createTable, createIndex, CHECK constraints, collations) | [migrations.md](migrations.md) |
 
 ## Hooks
 

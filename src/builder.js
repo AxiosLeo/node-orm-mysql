@@ -632,14 +632,36 @@ class ManageSQLBuilder extends Builder {
       index_name: options.name,
       table_name: options.table,
       visible: options.visible === false ? 'INVISIBLE' : 'VISIBLE',
-      column_names: options.columns.map(c => {
-        if (c.indexOf(' ') !== -1) {
-          let t = c.split(' ', 2);
-          return `\`${t[0]}\` ${t[1].toUpperCase()}`;
-        }
-        return `\`${c}\``;
-      }).join(', ')
+      column_names: options.columns.map(c => this.renderIndexKeyPart(c)).join(', ')
     });
+  }
+
+  /**
+   * @param {string|{expr: string, order?: 'asc'|'desc'}} part column name (optionally `name desc`) or an expression
+   */
+  renderIndexKeyPart(part) {
+    if (typeof part === 'string') {
+      if (part.indexOf(' ') !== -1) {
+        let t = part.split(' ', 2);
+        return `\`${t[0]}\` ${t[1].toUpperCase()}`;
+      }
+      return `\`${part}\``;
+    }
+    if (part === null || typeof part !== 'object' || Array.isArray(part)) {
+      throw new Error('Index key part must be a column name or { expr, order }.');
+    }
+    if (typeof part.expr !== 'string' || part.expr.trim().length === 0) {
+      throw new Error('Index key part expression is required.');
+    }
+    // MySQL tells an expression from a column name by the parentheses around it
+    let str = '(' + part.expr + ')';
+    if (typeof part.order !== 'undefined') {
+      if (part.order !== 'asc' && part.order !== 'desc') {
+        throw new Error('Index key part order must be "asc" or "desc".');
+      }
+      str += ' ' + part.order.toUpperCase();
+    }
+    return str;
   }
 
   createForeignKey(options, onCreateTable = false) {
@@ -885,6 +907,9 @@ class ManageSQLBuilder extends Builder {
       str += '(4)';
     } else if (type === 'DECIMAL') {
       str += `(${options.precision || 10}, ${options.scale || options.length || 6})`;
+    }
+    if (typeof options.collate === 'string' && options.collate.length > 0) {
+      str += ' COLLATE ' + options.collate;
     }
     if (options.allowNull === false || options.primaryKey === true) {
       str += ' NOT NULL';

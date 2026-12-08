@@ -1393,4 +1393,95 @@ describe('builder test case', () => {
       })).sql).to.throw('CHECK constraints are only supported in createTable.');
     });
   });
+
+  describe('ManageSQLBuilder column collation', () => {
+    it('writes the column collation right after the type in createTable', () => {
+      const sql = (new ManageSQLBuilder({
+        operator: 'create',
+        target: 'table',
+        name: 'invites',
+        collate: 'utf8mb4_unicode_ci',
+        columns: {
+          id: { type: 'int', primaryKey: true },
+          status: { type: 'varchar', length: 16, allowNull: false, collate: 'utf8mb4_bin' },
+          note: { type: 'varchar', length: 32 }
+        }
+      })).sql;
+      expect(sql).to.be.equal(
+        'CREATE TABLE `invites` ( `id` INT(11) NOT NULL, `status` VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, `note` VARCHAR(32), PRIMARY KEY (`id`) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE utf8mb4_unicode_ci'
+      );
+    });
+
+    it('writes the column collation when a column is added', () => {
+      const sql = (new ManageSQLBuilder({
+        operator: 'create',
+        target: 'column',
+        table: 'invites',
+        name: 'role',
+        type: 'varchar',
+        length: 16,
+        allowNull: false,
+        default: 'user',
+        collate: 'utf8mb4_bin'
+      })).sql;
+      expect(sql).to.be.equal(
+        'ALTER TABLE `invites` ADD COLUMN `role` VARCHAR(16) COLLATE utf8mb4_bin NOT NULL DEFAULT \'user\''
+      );
+    });
+
+    it('writes the column collation when a column is changed', () => {
+      const sql = (new ManageSQLBuilder({
+        operator: 'change',
+        target: 'column',
+        tableName: 'invites',
+        columnName: 'status',
+        options: { type: 'varchar', length: 16, allowNull: false, collate: 'utf8mb4_bin' }
+      })).sql;
+      expect(sql).to.be.equal(
+        'ALTER TABLE `invites` MODIFY COLUMN `status` VARCHAR(16) COLLATE utf8mb4_bin NOT NULL'
+      );
+    });
+  });
+
+  describe('ManageSQLBuilder createIndex key parts', () => {
+    const build = (columns, extra = {}) => new ManageSQLBuilder({
+      operator: 'create',
+      target: 'index',
+      table: 'invites',
+      name: 'idx_invites',
+      columns,
+      ...extra
+    });
+
+    it('keeps the output for plain column names', () => {
+      expect(build(['team_id', 'created_at desc']).sql).to.be.equal(
+        'CREATE INDEX `idx_invites` ON `invites` (`team_id`, `created_at` DESC) VISIBLE'
+      );
+    });
+
+    it('writes an expression key part as given, wrapped in parentheses', () => {
+      const sql = build(
+        ['team_id', { expr: 'IF(status = \'pending\', phone_lookup, NULL)' }],
+        { name: 'uniq_invites_pending_phone', unique: true }
+      ).sql;
+      expect(sql).to.be.equal(
+        'CREATE UNIQUE INDEX `uniq_invites_pending_phone` ON `invites` (`team_id`, (IF(status = \'pending\', phone_lookup, NULL))) VISIBLE'
+      );
+    });
+
+    it('writes the order of an expression key part', () => {
+      expect(build([{ expr: 'LOWER(`phone_lookup`)', order: 'desc' }, { expr: '`team_id` + 1', order: 'asc' }]).sql).to.be.equal(
+        'CREATE INDEX `idx_invites` ON `invites` ((LOWER(`phone_lookup`)) DESC, (`team_id` + 1) ASC) VISIBLE'
+      );
+    });
+
+    it('rejects a key part without an expression, of a wrong type, or with an unknown order', () => {
+      expect(() => build([{}]).sql).to.throw('Index key part expression is required.');
+      expect(() => build([{ expr: '  ' }]).sql).to.throw('Index key part expression is required.');
+      expect(() => build(['team_id', 1]).sql).to.throw('Index key part must be a column name or { expr, order }.');
+      expect(() => build([['team_id']]).sql).to.throw('Index key part must be a column name or { expr, order }.');
+      expect(() => build([{ expr: '`team_id` + 1', order: 'DESC' }]).sql)
+        .to.throw('Index key part order must be "asc" or "desc".');
+    });
+  });
 });
