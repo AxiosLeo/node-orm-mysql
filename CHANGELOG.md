@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.17.0 (2026-12-08)
 
 ### Breaking
 
@@ -38,6 +38,15 @@
 - `migration.createTable` no longer writes `name`, `columns` and the builder fields back into the options object you pass in. Reusing one options object for two tables used to make the second table carry the first table's columns.
 - `migration.createIndex` no longer writes into the options object you pass in either. Reusing one options object used to leave columns of the previous index in the next one when it had fewer columns.
 - `skills --install=claude` now also appends `pagination.md`. The Cursor and Windsurf targets already copied it but did not list it.
+
+## 0.16.0 (2026-11-16)
+
+### Added
+
+- `migrateModules(action, modules, options)` runs migration modules that are already loaded in memory, for example when the files are bundled and there is no directory to scan. `filename` is recorded in `migrate_logs`; use the name the file has on disk so the CLI and `migrateModules` recognize each other's work.
+- `up` runs the modules in the given order, `down` reverts the recorded ones in reverse order. The call returns `{ executed, skipped }`.
+- Each call opens its own connection and closes it before returning. Nothing is read from the file system, including `.connect.js`. `database` is required. The database is created when it does not exist, with `utf8mb4` and `utf8mb4_unicode_ci`.
+- It rejects with the original error when a migration fails. Each module runs in its own transaction. Modules whose statements already finished stay applied and recorded; the failing module is not recorded. A throw while a module is still being built runs no module from that call.
 
 ## 0.15.2 (2026-06-12)
 

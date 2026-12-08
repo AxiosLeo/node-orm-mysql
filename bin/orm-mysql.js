@@ -9,7 +9,7 @@ const app = new App({
   name: 'MySQL ORM CLI',
   desc: 'migrate, model, seed, etc.',
   bin: 'orm-mysql',
-  version: '0.15.2',
+  version: '0.17.0',
   commands_dir: path.join(__dirname, '../commands'),
 });
 
