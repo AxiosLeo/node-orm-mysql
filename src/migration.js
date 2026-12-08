@@ -108,6 +108,55 @@ async function init(context) {
   }
 }
 
+// column types which carry a collation
+const collatedTypes = ['CHAR', 'VARCHAR', 'STRING', 'TINYTEXT', 'TEXT', 'MEDIUMTEXT', 'LONGTEXT'];
+
+/**
+ * whether changeColumn has to read the collation of the column before it runs
+ * @param {{type?: string, collate?: string}} options
+ */
+function _keepsCollation(options) {
+  if (!options || typeof options.type !== 'string') {
+    return false;
+  }
+  if (typeof options.collate === 'string' && options.collate.length > 0) {
+    return false;
+  }
+  return collatedTypes.indexOf(options.type.toUpperCase()) > -1;
+}
+
+/**
+ * execute one queued statement
+ * @param {TransactionHandler} transaction
+ * @param {import('./migration').QueryItem} query
+ * @param {boolean} [debugMode]
+ */
+async function _execQuery(transaction, query, debugMode) {
+  let sql = query.sql;
+  if (query.keepCollation) {
+    // MODIFY COLUMN rewrites the whole column: without COLLATE the column falls back to the table default
+    const { tableName, columnName, options } = query.keepCollation;
+    const [rows] = await transaction.execute(
+      'SELECT COLLATION_NAME AS collation FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?',
+      [tableName, columnName]
+    );
+    const collate = rows && rows[0] ? rows[0].collation : null;
+    if (typeof collate === 'string' && collate.length > 0) {
+      sql = (new ManageSQLBuilder({
+        operator: 'change',
+        target: 'column',
+        tableName,
+        columnName,
+        options: { ...options, collate }
+      })).sql;
+    }
+  }
+  if (debugMode) {
+    debug.log(sql);
+  }
+  await transaction.query({ sql, values: query.values });
+}
+
 /**
  * initialize migration
  * @param {import('./migration').Context} context 
@@ -117,9 +166,11 @@ async function _exec(context, queries) {
   const transaction = new TransactionHandler(conn);
   await transaction.begin();
 
+  let current = null;
   try {
     const files = Object.keys(queries);
     await _foreach(files, async (file) => {
+      current = file;
       const hasMigrated = await transaction.table(context.task_key)
         .where('migration_key', context.task_key)
         .where('filename', file)
@@ -135,10 +186,7 @@ async function _exec(context, queries) {
 
       const sqls = queries[file];
       await _foreach(sqls, async (query) => {
-        if (context.debug) {
-          debug.log(query.sql);
-        }
-        await transaction.query(query);
+        await _execQuery(transaction, query, context.debug);
       });
 
       if (context.action === 'up') {
@@ -158,10 +206,18 @@ async function _exec(context, queries) {
         printer.green('Success migrate down: ').yellow(file).println(' ');
       }
     });
+    current = null;
     await transaction.commit();
   } catch (e) {
-    await transaction.rollback();
-    debug.log(e);
+    try {
+      await transaction.rollback();
+    } catch (err) {
+      // keep the original error
+    }
+    if (current !== null) {
+      printer.red(`Failed migrate ${context.action}: `).yellow(current).println(' ');
+    }
+    throw e;
   }
 }
 
@@ -355,7 +411,12 @@ function _initMigration(file, queries = {}) {
         columnName,
         options
       });
-      queries[file].push({ sql: builder.sql, values: builder.values });
+      const query = { sql: builder.sql, values: builder.values };
+      if (_keepsCollation(options)) {
+        // plain data, not a function: the directory based run deep clones the queued items
+        query.keepCollation = { tableName, columnName, options: { ...options } };
+      }
+      queries[file].push(query);
     }, ...baseAttr
   });
 
@@ -468,10 +529,7 @@ async function _execModule(conn, task) {
   await transaction.begin();
   try {
     for (const query of task.queries) {
-      if (task.debug) {
-        debug.log(query.sql);
-      }
-      await transaction.query(query);
+      await _execQuery(transaction, query, task.debug);
     }
     if (action === 'up') {
       await transaction.table(taskKey).insert({

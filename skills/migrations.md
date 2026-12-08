@@ -48,11 +48,11 @@ npx orm-mysql migrate down [dir] --host=localhost --port=3306 --user=root --pass
 - `dir` defaults to the current directory. A `.connect.js` in that directory exporting `{ host, port, user, password, database }` overrides the command-line connection options.
 - The database is created when it does not exist, with `utf8mb4` and `utf8mb4_unicode_ci`.
 - Applied files are recorded by file name in the `migrate_logs` table.
-- **The command exits with code 0 even when a migration fails.** Read the output: an applied file prints `Success migrate up: <file>`, a failure prints the MySQL error.
+- An applied file prints `Success migrate up: <file>`. When a migration fails, the command prints `Failed migrate up: <file>` and the MySQL error, then exits with a non-zero code.
 
 ### From Code
 
-Use `migrateModules` when the result matters to the caller, or when the files are bundled and there is no directory to scan.
+`migrateModules` runs migrations that are already loaded, for example when the files are bundled and there is no directory to scan. It returns the file names it executed and skipped.
 
 ```javascript
 const { migrateModules } = require("@axiosleo/orm-mysql");
@@ -75,13 +75,15 @@ const { executed, skipped } = await migrateModules("up", modules, {
 - `up` runs the modules in the given order, `down` reverts the recorded ones in reverse order.
 - It rejects with the original MySQL error when a migration fails. Migrations before the failing one stay applied and recorded.
 - Each call opens its own connection and closes it before returning. `.connect.js` is not read.
-- `migrate(action, dir, options)` is the function behind the CLI. Like the CLI, it does not reject when a migration fails.
+- `migrate(action, dir, options)` is the function behind the CLI: it scans `dir` and resolves with nothing. It rejects with the original MySQL error when a migration fails. It leaves its connection open, so a script that calls it has to end the process itself; prefer `migrateModules` in application code.
 
 ### When a Migration Fails
 
 Statements run inside a transaction, but MySQL commits a DDL statement on its own, together with everything before it. A failure is therefore rolled back only when no DDL statement ran before it in the same transaction. `migrateModules` uses one transaction per file, the CLI one for the whole run.
 
 Otherwise the statements before the failing one stay applied, including data changes made after a DDL statement. The failed file is not recorded. Undo the applied statements by hand, or adjust the file, before running it again. Keep each file small.
+
+With the CLI, a file that printed `Success` earlier in the same run is rolled back together with the failing one, unless a DDL statement committed it in between. `migrate_logs` tells which files are applied.
 
 ## Methods
 
@@ -150,7 +152,7 @@ CREATE TABLE `team_members` (
 | `precision` | `DECIMAL` precision |
 | `collate` | `COLLATE <collate>` right after the type |
 | `allowNull: false` | `NOT NULL`. Columns are nullable unless this or `primaryKey` is set |
-| `unsigned` | `UNSIGNED`. Only works on a nullable column, see Known Limits |
+| `unsigned` | `UNSIGNED` right after the type |
 | `default` | A string is quoted, a number is written as is, `null` gives `DEFAULT NULL`, `"timestamp"` gives `DEFAULT CURRENT_TIMESTAMP`. Throws on a primary key column |
 | `onUpdate` | `ON UPDATE <value>`, for example `"CURRENT_TIMESTAMP"` |
 | `autoIncrement` | `AUTO_INCREMENT` |
@@ -193,12 +195,14 @@ CREATE TABLE `team_members` (
 
 ```javascript
 migration.addColumn("teams", "code", { type: "varchar", length: 32, collate: "utf8mb4_bin", after: "id" });
-migration.changeColumn("teams", "code", { type: "varchar", length: 64, allowNull: false, collate: "utf8mb4_bin" });
+// `code` stays utf8mb4_bin: the collation is kept when `collate` is left out
+migration.changeColumn("teams", "code", { type: "varchar", length: 64, allowNull: false });
 migration.dropColumn("teams", "code");
 ```
 
 - `after` places the column behind another one. The TypeScript types declare it only for `createColumn`.
-- `changeColumn` writes the complete column definition. Repeat every option you want to keep; whatever is left out is reset, including `collate`.
+- `changeColumn` writes the complete column definition. Repeat every option you want to keep; whatever is left out is reset, for example `allowNull`, `default` and `comment`.
+- The collation is the exception. When `collate` is left out and the new type is `char`, `varchar`, `string`, `tinytext`, `text`, `mediumtext` or `longtext`, the column keeps the collation it has, and with it its character set. The collation is read from the database right before the statement runs, one extra query. Set `collate` to change it; to go back to the default of the table, name that collation.
 - `primaryKey`, `uniqIndex` and `references` create no key here. `primaryKey` only adds `NOT NULL`. Use `createIndex` and `createForeignKey`.
 
 ## createIndex
@@ -268,7 +272,6 @@ migration.raw("ALTER TABLE `admin_permissions` DROP PRIMARY KEY, ADD PRIMARY KEY
 
 ## Known Limits
 
-- `unsigned: true` together with `allowNull: false` or `primaryKey: true` produces `NOT NULL UNSIGNED`, which MySQL rejects as a syntax error. Leave `unsigned` out on such columns, or write the statement with `raw`.
 - `enum` and `set` columns cannot be written: there is no option for the value list. Use `varchar` with a `check`.
 - A string `default` and a `comment` are put between single quotes without escaping. They must not contain a single quote.
 - The `fulltext` and `spatial` options of `createIndex` have no effect; a plain index is created.

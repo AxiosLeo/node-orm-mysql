@@ -3,6 +3,15 @@ import { ColumnItem } from '../index';
 type QueryItem = {
   sql: string,
   values: any[],
+  /**
+   * set by changeColumn when a text column is changed without `collate`:
+   * the collation of the column is read right before the statement runs and written into it
+   */
+  keepCollation?: {
+    tableName: string,
+    columnName: string,
+    options: Record<string, any>
+  },
 };
 
 export type ManageBuilderOptions = {

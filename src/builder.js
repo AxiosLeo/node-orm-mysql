@@ -908,14 +908,15 @@ class ManageSQLBuilder extends Builder {
     } else if (type === 'DECIMAL') {
       str += `(${options.precision || 10}, ${options.scale || options.length || 6})`;
     }
+    // UNSIGNED belongs to the data type: MySQL rejects it after NOT NULL
+    if (options.unsigned === true) {
+      str += ' UNSIGNED';
+    }
     if (typeof options.collate === 'string' && options.collate.length > 0) {
       str += ' COLLATE ' + options.collate;
     }
     if (options.allowNull === false || options.primaryKey === true) {
       str += ' NOT NULL';
-    }
-    if (options.unsigned === true) {
-      str += ' UNSIGNED';
     }
     if (typeof options.default !== 'undefined') {
       if (options.primaryKey === true) {

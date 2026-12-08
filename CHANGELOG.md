@@ -20,6 +20,10 @@
 
 - **A `collate` option on a column is now applied.** It used to be ignored. `createTable`, `createColumn`, `addColumn` and `changeColumn` write `COLLATE <collate>` right after the column type.
 
+- **`changeColumn` without `collate` keeps the collation of a text column.** `MODIFY COLUMN` without `COLLATE` puts a column back on the default collation of its table, so changing the length of a `utf8mb4_bin` column used to make it case-insensitive. When the new type is `CHAR`, `VARCHAR` (`STRING`), `TINYTEXT`, `TEXT`, `MEDIUMTEXT` or `LONGTEXT`, the collation of the column is now read from `information_schema` right before the statement runs and written into it, one extra query per such call. The character set of the column is kept with it. To put a column back on the default of its table, pass that collation as `collate`.
+
+- **A failed migration now makes `migrate()` reject and `orm-mysql migrate` exit with a non-zero code.** The error used to be printed while `migrate()` resolved and the command exited with code 0. The transaction is rolled back, the failing file is printed as `Failed migrate up: <file>` (or `down`), and the original MySQL error is thrown. Callers of `migrate()` have to handle the rejection; `migrateModules` already behaved this way.
+
 ### Added
 
 - `createTable` accepts `collate`. When set, the statement ends with `COLLATE <collate>`, for example `{ collate: 'utf8mb4_unicode_ci' }`.
@@ -30,6 +34,7 @@
 
 ### Fixed
 
+- `unsigned: true` together with `allowNull: false` or `primaryKey: true` produced `NOT NULL UNSIGNED`, which MySQL rejects as a syntax error. `UNSIGNED` is now written right after the type: `` `id` INT(11) UNSIGNED NOT NULL AUTO_INCREMENT ``.
 - `migration.createTable` no longer writes `name`, `columns` and the builder fields back into the options object you pass in. Reusing one options object for two tables used to make the second table carry the first table's columns.
 - `migration.createIndex` no longer writes into the options object you pass in either. Reusing one options object used to leave columns of the previous index in the next one when it had fewer columns.
 - `skills --install=claude` now also appends `pagination.md`. The Cursor and Windsurf targets already copied it but did not list it.

@@ -747,10 +747,16 @@ export declare class MigrationInterface {
   renameTable(oldTableName: string, newTableName: string): void;
 
   /**
-   * change column
-   * @param tableName 
-   * @param columnName 
-   * @param options 
+   * change column: writes the complete column definition (`MODIFY COLUMN`),
+   * an option that is left out is reset.
+   *
+   * The collation is the exception. When `collate` is left out and the new type is a text type
+   * (`CHAR`, `VARCHAR`, `TINYTEXT`, `TEXT`, `MEDIUMTEXT`, `LONGTEXT`), the collation the column has
+   * is read right before the statement runs and written into it, one extra query.
+   * Pass `collate` to change the collation, also to go back to the default of the table.
+   * @param tableName
+   * @param columnName
+   * @param options
    */
   changeColumn(tableName: string, columnName: string, options: {
     type: FieldType,
@@ -768,7 +774,10 @@ export type MigrateOptions = {
 };
 
 /**
- * migrate database
+ * migrate database with the migration files in `dir`, the function behind `orm-mysql migrate`.
+ *
+ * - all pending files run in one transaction
+ * - rejects with the original error when a migration fails, after rolling the transaction back
  * @param action 
  * @param dir 
  * @param options 

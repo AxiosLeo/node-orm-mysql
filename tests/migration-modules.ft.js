@@ -229,15 +229,34 @@ async function test5_cliInterop() {
       '};',
       ''
     ].join('\n'),
+    // code 建成 utf8mb4_bin，随后不写 collate 改长度：排序规则要沿用
     '002.more.js': [
       '\'use strict\';',
       'module.exports = {',
-      '  up: (migration) => migration.createTable(\'c_second\', { id: { type: \'int\', allowNull: false, primaryKey: true, autoIncrement: true } }),',
+      '  up: (migration) => {',
+      '    migration.createTable(\'c_second\', {',
+      '      id: { type: \'int\', unsigned: true, primaryKey: true, autoIncrement: true },',
+      '      code: { type: \'varchar\', length: 16, allowNull: false, collate: \'utf8mb4_bin\' }',
+      '    });',
+      '    migration.changeColumn(\'c_second\', \'code\', { type: \'varchar\', length: 32, allowNull: false });',
+      '  },',
       '  down: (migration) => migration.dropTable(\'c_second\')',
       '};',
       ''
     ].join('\n')
   };
+  // 第一条语句能执行，第二条失败：整份迁移回滚，命令行以非零退出
+  const badFile = [
+    '\'use strict\';',
+    'module.exports = {',
+    '  up: (migration) => {',
+    '    migration.insertData(\'c_second\', [{ code: \'kept\' }]);',
+    '    migration.raw(\'INSERT INTO `no_such_table` (`id`) VALUES (1)\', []);',
+    '  },',
+    '  down: (migration) => migration.raw(\'DELETE FROM `c_second`\', [])',
+    '};',
+    ''
+  ].join('\n');
   Object.keys(files).forEach((name) => fs.writeFileSync(path.join(dir, name), files[name]));
   const modules = Object.keys(files).map((filename) => ({ filename, ...require(path.join(dir, filename)) }));
   const cli = (action) => execFileSync(process.execPath, [
@@ -266,6 +285,33 @@ async function test5_cliInterop() {
     const again = await migrateModules('up', modules, optionsFor(DB_C));
     assert.deepStrictEqual(again, { executed: [], skipped: ['001.init.js', '002.more.js'] });
     success('命令行执行过的迁移，migrateModules 识别为已执行');
+
+    const [columnRows] = await admin.query(
+      'SELECT COLUMN_NAME AS column_name, COLUMN_TYPE AS column_type, COLLATION_NAME AS collation FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = \'c_second\'',
+      [DB_C]
+    );
+    const columnOf = (name) => columnRows.find((item) => item.column_name === name);
+    assert.strictEqual(columnOf('code').column_type, 'varchar(32)');
+    assert.strictEqual(columnOf('code').collation, 'utf8mb4_bin');
+    assert.ok(columnOf('id').column_type.indexOf('unsigned') > -1, `c_second.id was created as ${columnOf('id').column_type}`);
+    success('命令行方式下，changeColumn 不写 collate 时沿用列原有的 utf8mb4_bin');
+
+    fs.writeFileSync(path.join(dir, '003.bad.js'), badFile);
+    let failure = null;
+    try {
+      cli('up');
+    } catch (err) {
+      failure = err;
+    }
+    assert.ok(failure, 'the command was expected to fail');
+    assert.ok(typeof failure.status === 'number' && failure.status !== 0, `exit code was ${failure.status}`);
+    const failureOutput = `${failure.stdout}${failure.stderr}`;
+    assert.ok(failureOutput.indexOf('no_such_table') > -1, `database error is missing in the output: ${failureOutput}`);
+    assert.ok(failureOutput.indexOf('Failed migrate up') > -1 && failureOutput.indexOf('003.bad.js') > -1,
+      `failed file is missing in the output: ${failureOutput}`);
+    assert.deepStrictEqual(await logsOf(DB_C), ['001.init.js', '002.more.js']);
+    assert.strictEqual(await countOf(DB_C, 'c_second'), 0);
+    success(`迁移失败时命令行退出码为 ${failure.status}，输出里有数据库错误和失败的文件，失败的迁移没有记录也没有留下数据`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -297,8 +343,9 @@ async function test6_createTableSql() {
         collate: 'utf8mb4_unicode_ci'
       });
       migration.createTable('invites', {
-        id: { type: 'int', primaryKey: true, autoIncrement: true },
-        team_id: { type: 'int', allowNull: false },
+        // unsigned 与 NOT NULL 同时出现
+        id: { type: 'int', unsigned: true, primaryKey: true, autoIncrement: true },
+        team_id: { type: 'int', unsigned: true, allowNull: false },
         phone_lookup: { type: 'varchar', length: 64, allowNull: false },
         status: {
           type: 'varchar',
@@ -326,6 +373,18 @@ async function test6_createTableSql() {
         length: 32,
         allowNull: false,
         collate: 'utf8mb4_bin'
+      });
+      // 不写 collate 改长度：role 沿用 utf8mb4_bin，phone_lookup 沿用表的默认排序规则
+      migration.changeColumn('invites', 'role', {
+        type: 'varchar',
+        length: 32,
+        allowNull: false,
+        default: 'member'
+      });
+      migration.changeColumn('invites', 'phone_lookup', {
+        type: 'varchar',
+        length: 96,
+        allowNull: false
       });
     },
     down: (migration) => {
@@ -412,19 +471,30 @@ async function test6_createTableSql() {
   success('CHECK 约束已生效，违反约束的插入被拒绝');
 
   const [columnRows] = await admin.query(
-    'SELECT TABLE_NAME AS table_name, COLUMN_NAME AS column_name, COLLATION_NAME AS collation FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME IN (\'invites\', \'labeled\')',
+    'SELECT TABLE_NAME AS table_name, COLUMN_NAME AS column_name, COLUMN_TYPE AS column_type, COLLATION_NAME AS collation FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME IN (\'invites\', \'labeled\')',
     [DB_D]
   );
-  const columnCollation = (table, column) => {
+  const columnOf = (table, column) => {
     const row = columnRows.find((item) => item.table_name === table && item.column_name === column);
     assert.ok(row, `missing column ${table}.${column}`);
-    return row.collation;
+    return row;
   };
+  const columnCollation = (table, column) => columnOf(table, column).collation;
   assert.strictEqual(columnCollation('invites', 'status'), 'utf8mb4_bin');
-  assert.strictEqual(columnCollation('invites', 'role'), 'utf8mb4_bin');
   assert.strictEqual(columnCollation('labeled', 'name'), 'utf8mb4_bin');
+  success('列排序规则 utf8mb4_bin 在建表、加列、改列里都已生效');
+
+  assert.strictEqual(columnOf('invites', 'role').column_type, 'varchar(32)');
+  assert.strictEqual(columnCollation('invites', 'role'), 'utf8mb4_bin');
+  assert.strictEqual(columnOf('invites', 'phone_lookup').column_type, 'varchar(96)');
   assert.strictEqual(columnCollation('invites', 'phone_lookup'), charsetDefault);
-  success(`列排序规则 utf8mb4_bin 在建表、加列、改列里都已生效，未指定的列为 ${charsetDefault}`);
+  success(`changeColumn 不写 collate 时沿用列原有的排序规则：utf8mb4_bin 的列不变，未指定的列仍为 ${charsetDefault}`);
+
+  for (const column of ['id', 'team_id']) {
+    const columnType = columnOf('invites', column).column_type;
+    assert.ok(columnType.indexOf('unsigned') > -1, `invites.${column} was created as ${columnType}`);
+  }
+  success('unsigned 与 NOT NULL 同时出现的列可以建出来');
 
   const [inviteIndexes] = await admin.query(
     'SELECT INDEX_NAME AS name, SEQ_IN_INDEX AS seq, COLUMN_NAME AS column_name, EXPRESSION AS expression, NON_UNIQUE AS non_unique FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = \'invites\' ORDER BY INDEX_NAME, SEQ_IN_INDEX',

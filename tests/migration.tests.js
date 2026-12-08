@@ -1,16 +1,21 @@
 'use strict';
 
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const mm = require('mm');
 const mysqlPromise = require('mysql2/promise');
 let expect = null;
-const { _initMigration, runModules } = require('../src/migration');
+const { _initMigration, runModules, run } = require('../src/migration');
+const { _clients } = require('../src/client');
 
 /**
  * fake mysql2/promise connection which records what runModules does with it
- * @param {{databaseExists?: boolean, tableExists?: boolean, migrated?: string[], failOn?: string, error?: Error}} state
+ * @param {{databaseExists?: boolean, tableExists?: boolean, migrated?: string[], failOn?: string, error?: Error, collation?: string|null}} state
+ * `collation` answers the column collation lookup of changeColumn: no row when it is left out
  */
 function createFakeConnection(state = {}) {
-  const calls = { queries: [], executed: [], begin: 0, commit: 0, rollback: 0, end: 0 };
+  const calls = { queries: [], executed: [], values: [], begin: 0, commit: 0, rollback: 0, end: 0 };
   return {
     calls,
     // callback style connection used by QueryHandler
@@ -29,10 +34,17 @@ function createFakeConnection(state = {}) {
       calls.queries.push(sql);
       return [{}];
     },
-    execute: async (sql) => {
+    execute: async (sql, values) => {
       calls.executed.push(sql);
+      calls.values.push(values);
       if (state.failOn && sql.indexOf(state.failOn) > -1) {
         throw state.error;
+      }
+      if (sql.indexOf('information_schema.COLUMNS') > -1) {
+        return [typeof state.collation === 'undefined' ? [] : [{ collation: state.collation }]];
+      }
+      if (sql.indexOf('SELECT COUNT(*)') > -1) {
+        return [[{ count: 0 }]];
       }
       return [{ affectedRows: 1, insertId: 1 }];
     },
@@ -270,6 +282,49 @@ describe('migration test case', () => {
       expect(queries[file][0].sql).to.be.equal(
         'CREATE UNIQUE INDEX `uniq_invites_pending_phone` ON `invites` (`team_id`, (IF(status = \'pending\', phone_lookup, NULL))) VISIBLE'
       );
+    });
+  });
+
+  describe('changeColumn method', () => {
+    it('marks a text column without collate so that its collation is read before the statement runs', () => {
+      const queries = {};
+      const file = 'test_migration.js';
+      queries[file] = [];
+      const migrationObj = _initMigration(file, queries);
+      const options = { type: 'varchar', length: 32, allowNull: false };
+
+      migrationObj.changeColumn('users', 'role', options);
+      expect(options).to.deep.equal({ type: 'varchar', length: 32, allowNull: false });
+      // a later change of the caller's object must not reach the queued item
+      options.length = 64;
+      migrationObj.changeColumn('users', 'bio', { type: 'TEXT' });
+
+      expect(queries[file][0].sql).to.be.equal('ALTER TABLE `users` MODIFY COLUMN `role` VARCHAR(32) NOT NULL');
+      expect(queries[file][0].keepCollation).to.deep.equal({
+        tableName: 'users',
+        columnName: 'role',
+        options: { type: 'varchar', length: 32, allowNull: false }
+      });
+      expect(queries[file][1].keepCollation).to.deep.equal({
+        tableName: 'users',
+        columnName: 'bio',
+        options: { type: 'TEXT' }
+      });
+    });
+
+    it('does not mark a column with an explicit collate or without a text type', () => {
+      const queries = {};
+      const file = 'test_migration.js';
+      queries[file] = [];
+      const migrationObj = _initMigration(file, queries);
+
+      migrationObj.changeColumn('users', 'role', { type: 'varchar', length: 32, collate: 'utf8mb4_bin' });
+      migrationObj.changeColumn('users', 'age', { type: 'int', allowNull: false });
+
+      expect(queries[file][0].sql).to.be.equal('ALTER TABLE `users` MODIFY COLUMN `role` VARCHAR(32) COLLATE utf8mb4_bin');
+      expect(queries[file][0]).to.not.have.property('keepCollation');
+      expect(queries[file][1].sql).to.be.equal('ALTER TABLE `users` MODIFY COLUMN `age` INT(11) NOT NULL');
+      expect(queries[file][1]).to.not.have.property('keepCollation');
     });
   });
 
@@ -663,6 +718,110 @@ describe('migration test case', () => {
       expect(conn.calls.executed.length).to.be.equal(0);
       expect(conn.calls.begin).to.be.equal(0);
       expect(conn.calls.end).to.be.equal(1);
+    });
+
+    const changeRole = () => [{
+      filename: '003.role.js',
+      up: (migration) => migration.changeColumn('users', 'role', { type: 'varchar', length: 32, allowNull: false })
+    }];
+    const lookup = 'information_schema.COLUMNS';
+
+    it('should keep the collation of a column changed without collate', async () => {
+      useConnection({ collation: 'utf8mb4_bin' });
+      await runModules('up', changeRole(), options);
+
+      const at = conn.calls.executed.findIndex((sql) => sql.indexOf(lookup) > -1);
+      expect(at).to.be.above(-1);
+      expect(conn.calls.values[at]).to.be.deep.equal(['users', 'role']);
+      expect(conn.calls.executed[at + 1]).to.be.equal(
+        'ALTER TABLE `users` MODIFY COLUMN `role` VARCHAR(32) COLLATE utf8mb4_bin NOT NULL'
+      );
+    });
+
+    it('should run the statement as written when the column has no collation to keep', async () => {
+      // the column is not found
+      useConnection();
+      await runModules('up', changeRole(), options);
+      let at = conn.calls.executed.findIndex((sql) => sql.indexOf(lookup) > -1);
+      expect(conn.calls.executed[at + 1]).to.be.equal('ALTER TABLE `users` MODIFY COLUMN `role` VARCHAR(32) NOT NULL');
+
+      // the column has no collation, e.g. it is not a text column yet
+      useConnection({ collation: null });
+      await runModules('up', changeRole(), options);
+      at = conn.calls.executed.findIndex((sql) => sql.indexOf(lookup) > -1);
+      expect(conn.calls.executed[at + 1]).to.be.equal('ALTER TABLE `users` MODIFY COLUMN `role` VARCHAR(32) NOT NULL');
+    });
+  });
+
+  describe('run method', () => {
+    const taskKey = 'migrate_logs_unit';
+    let conn = null;
+    let dir = null;
+    const createContext = (state, files) => {
+      conn = createFakeConnection(state);
+      mm(mysqlPromise, 'createConnection', async () => conn);
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orm-mysql-run-'));
+      Object.keys(files).forEach((name) => fs.writeFileSync(path.join(dir, name), files[name]));
+      return {
+        action: 'up',
+        files: Object.keys(files),
+        items: {},
+        task_key: taskKey,
+        config: { dir },
+        connection: { host: '127.0.0.1', port: 3306, user: 'root', password: 'pwd', database: 'db_a' }
+      };
+    };
+
+    afterEach(() => {
+      mm.restore();
+      // the connection is cached by name, the next test needs its own
+      delete _clients[taskKey + '_transaction'];
+      if (dir) {
+        fs.rmSync(dir, { recursive: true, force: true });
+        dir = null;
+      }
+    });
+
+    it('should keep the collation of a column changed without collate', async () => {
+      const context = createContext({ collation: 'utf8mb4_bin' }, {
+        '001.role.js': [
+          '\'use strict\';',
+          'module.exports = {',
+          '  up: (migration) => migration.changeColumn(\'users\', \'role\', { type: \'varchar\', length: 32, allowNull: false })',
+          '};',
+          ''
+        ].join('\n')
+      });
+      await run(context);
+
+      const at = conn.calls.executed.findIndex((sql) => sql.indexOf('information_schema.COLUMNS') > -1);
+      expect(at).to.be.above(-1);
+      expect(conn.calls.values[at]).to.be.deep.equal(['users', 'role']);
+      expect(conn.calls.executed[at + 1]).to.be.equal(
+        'ALTER TABLE `users` MODIFY COLUMN `role` VARCHAR(32) COLLATE utf8mb4_bin NOT NULL'
+      );
+      expect(conn.calls.executed[at + 2]).to.include('INSERT INTO `' + taskKey + '`');
+      expect(conn.calls.commit).to.be.equal(1);
+      expect(conn.calls.rollback).to.be.equal(0);
+    });
+
+    it('should throw the original error and roll back when a statement fails', async () => {
+      const error = new Error('Table \'db_a.no_such_table\' doesn\'t exist');
+      const context = createContext({ failOn: 'no_such_table', error }, {
+        '001.bad.js': [
+          '\'use strict\';',
+          'module.exports = {',
+          '  up: (migration) => migration.raw(\'INSERT INTO `no_such_table` (`id`) VALUES (1)\')',
+          '};',
+          ''
+        ].join('\n')
+      });
+      const err = await catchError(run(context));
+
+      expect(err).to.be.equal(error);
+      expect(conn.calls.rollback).to.be.equal(1);
+      expect(conn.calls.commit).to.be.equal(0);
+      expect(conn.calls.executed.some((sql) => sql.indexOf('INSERT INTO `' + taskKey + '`') > -1)).to.be.equal(false);
     });
   });
 });

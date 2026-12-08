@@ -1443,6 +1443,36 @@ describe('builder test case', () => {
     });
   });
 
+  describe('ManageSQLBuilder UNSIGNED position', () => {
+    it('writes UNSIGNED before NOT NULL', () => {
+      const sql = (new ManageSQLBuilder({
+        operator: 'create',
+        target: 'column',
+        table: 'orders',
+        name: 'qty',
+        type: 'int',
+        unsigned: true,
+        allowNull: false,
+        default: 0
+      })).sql;
+      expect(sql).to.be.equal('ALTER TABLE `orders` ADD COLUMN `qty` INT(11) UNSIGNED NOT NULL DEFAULT 0');
+    });
+
+    it('writes UNSIGNED before NOT NULL on an auto increment primary key', () => {
+      const sql = (new ManageSQLBuilder({
+        operator: 'create',
+        target: 'table',
+        name: 'orders',
+        columns: {
+          id: { type: 'int', unsigned: true, primaryKey: true, autoIncrement: true }
+        }
+      })).sql;
+      expect(sql).to.be.equal(
+        'CREATE TABLE `orders` ( `id` INT(11) UNSIGNED NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
+      );
+    });
+  });
+
   describe('ManageSQLBuilder createIndex key parts', () => {
     const build = (columns, extra = {}) => new ManageSQLBuilder({
       operator: 'create',
