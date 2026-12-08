@@ -585,7 +585,8 @@ class ManageSQLBuilder extends Builder {
     _validate(options, {
       name: 'required|string',
       engine: [{ in: ['InnoDB', 'MyISAM', 'MEMORY'] }],
-      charset: 'string'
+      charset: 'string',
+      collate: 'string'
     });
     if (is.empty(options.columns)) {
       throw new Error('At least one column is required');
@@ -593,13 +594,17 @@ class ManageSQLBuilder extends Builder {
     let columns = Object.keys(options.columns).map(name => {
       return { name, ...options.columns[name] };
     });
-    options = _assign({
+    let tableOptions = _assign({
       engine: 'InnoDB',
       charset: 'utf8mb4'
     }, options, {
-      columns: this.createColumns(columns, options.name)
+      columns: this.createColumns(columns, options.name, options.checks)
     });
-    return _render('CREATE TABLE `${name}` ( ${columns} ) ENGINE=${engine} DEFAULT CHARSET=${charset}', options);
+    let sql = _render('CREATE TABLE `${name}` ( ${columns} ) ENGINE=${engine} DEFAULT CHARSET=${charset}', tableOptions);
+    if (typeof tableOptions.collate === 'string' && tableOptions.collate.length > 0) {
+      sql += ' COLLATE ' + tableOptions.collate;
+    }
+    return sql;
   }
 
   createColumn(options) {
@@ -722,16 +727,63 @@ class ManageSQLBuilder extends Builder {
     return _render('ALTER TABLE `${table}` DROP FOREIGN KEY `${name}`', options);
   }
 
-  createColumns(columns, table) {
-    let primaryColumn = null;
+  /**
+   * @param {string|{name?: string, expr?: string}} check
+   * @param {string} defaultName empty when the caller must supply a name
+   * @param {Record<string, boolean>} usedNames
+   */
+  renderCheckConstraint(check, defaultName, usedNames) {
+    let name = defaultName;
+    let expr = check;
+    let explicitName = false;
+    if (check !== null && typeof check === 'object') {
+      explicitName = Object.prototype.hasOwnProperty.call(check, 'name');
+      if (explicitName) {
+        name = check.name;
+      }
+      expr = check.expr;
+    }
+    if (typeof name !== 'string' || name.length === 0) {
+      throw new Error('CHECK constraint name is required.');
+    }
+    if (name.indexOf('`') !== -1) {
+      throw new Error('CHECK constraint name "' + name + '" must not contain a backtick.');
+    }
+    if (name.length > 64) {
+      let message = 'CHECK constraint name "' + name + '" exceeds 64 characters.';
+      if (!explicitName) {
+        message += ' Specify check.name explicitly.';
+      }
+      throw new Error(message);
+    }
+    if (usedNames[name]) {
+      throw new Error('Duplicate CHECK constraint name "' + name + '".');
+    }
+    usedNames[name] = true;
+    if (typeof expr !== 'string' || expr.length === 0) {
+      throw new Error('CHECK constraint expression is required.');
+    }
+    return 'CONSTRAINT `' + name + '` CHECK (' + expr + ')';
+  }
+
+  createColumns(columns, table, checks) {
+    let primaryColumns = [];
     let indexColumns = [];
     let referenceColumns = [];
+    let checkClauses = [];
+    let usedCheckNames = {};
     let strs = columns.map(column => {
-      let str = this.renderSingleColumn(column);
+      let columnDef = { ...column };
+      delete columnDef.check;
+      let str = this.renderSingleColumn(columnDef);
       if (column.primaryKey === true) {
-        primaryColumn = column;
-      } else if (column.uniqIndex === true) {
+        primaryColumns.push(column);
+      }
+      if (column.uniqIndex === true) {
         indexColumns.push(column);
+      }
+      if (Object.prototype.hasOwnProperty.call(column, 'check')) {
+        checkClauses.push(this.renderCheckConstraint(column.check, 'chk_' + table + '_' + column.name, usedCheckNames));
       }
       if (column.reference && !column.references) {
         column.references = column.reference;
@@ -766,9 +818,13 @@ class ManageSQLBuilder extends Builder {
       }
       return str;
     });
-    if (primaryColumn) {
-      strs.push(`PRIMARY KEY (\`${primaryColumn.name}\`)`);
-      strs.push(`UNIQUE INDEX \`${primaryColumn.name}\` (\`${primaryColumn.name}\` ASC) VISIBLE`);
+    if (primaryColumns.length === 1) {
+      let only = primaryColumns[0];
+      // a single-column primary key is already unique; uniqIndex would repeat it
+      indexColumns = indexColumns.filter((column) => column !== only);
+      strs.push(`PRIMARY KEY (\`${only.name}\`)`);
+    } else if (primaryColumns.length > 1) {
+      strs.push('PRIMARY KEY (' + primaryColumns.map((column) => `\`${column.name}\``).join(', ') + ')');
     }
     if (indexColumns.length > 0) {
       indexColumns.forEach((i) => {
@@ -780,10 +836,23 @@ class ManageSQLBuilder extends Builder {
         strs.push(this.createForeignKey(r, true));
       });
     }
+    if (Array.isArray(checks)) {
+      checks.forEach((item) => {
+        checkClauses.push(this.renderCheckConstraint(item, '', usedCheckNames));
+      });
+    } else if (typeof checks !== 'undefined') {
+      throw new Error('checks must be an array.');
+    }
+    checkClauses.forEach((clause) => {
+      strs.push(clause);
+    });
     return strs.join(', ');
   }
 
   renderSingleColumn(options) {
+    if (Object.prototype.hasOwnProperty.call(options, 'check')) {
+      throw new Error('CHECK constraints are only supported in createTable.');
+    }
     _validate(options, {
       name: 'required|string',
       type: 'required|string',

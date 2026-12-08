@@ -11,7 +11,12 @@ export type ManageBuilderOptions = {
   target: 'table' | 'column' | 'index' | 'foreign_key';
   name?: string;
   engine?: 'InnoDB' | 'MyISAM' | 'MEMORY',
-  charset?: string
+  charset?: string,
+  collate?: string,
+  checks?: Array<{
+    name: string,
+    expr: string
+  }>
 }
 
 export type Context = {

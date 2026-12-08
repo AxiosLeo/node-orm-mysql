@@ -174,13 +174,13 @@ function _initMigration(file, queries = {}) {
   };
   Object.defineProperty(migration, 'createTable', {
     value: function (table, columns, options = {}) {
-      _assign(options, {
+      // copy: the same options object is often reused for the next table
+      const builder = new ManageSQLBuilder(_assign({}, options, {
         operator: 'create',
         target: 'table',
         name: table,
         columns
-      });
-      const builder = new ManageSQLBuilder(options);
+      }));
       queries[file].push({ sql: builder.sql, values: builder.values });
     }, ...baseAttr
   });

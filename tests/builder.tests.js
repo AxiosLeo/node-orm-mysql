@@ -1241,4 +1241,156 @@ describe('builder test case', () => {
       expect(sql).to.include('ON UPDATE RESTRICT');
     });
   });
+
+  describe('ManageSQLBuilder createTable primary key, collation and CHECK', () => {
+    const membership = () => ({
+      operator: 'create',
+      target: 'table',
+      name: 'membership',
+      columns: {
+        account_id: { type: 'int', allowNull: false, primaryKey: true },
+        org_id: { type: 'int', allowNull: false, primaryKey: true },
+        role: {
+          type: 'varchar',
+          length: 16,
+          allowNull: false,
+          check: '`role` IN (\'admin\',\'user\')'
+        }
+      },
+      checks: [{ name: 'chk_membership_ids', expr: '`account_id` <> `org_id`' }]
+    });
+
+    it('keeps the default table options and does not add a unique index for the primary key', () => {
+      const sql = (new ManageSQLBuilder({
+        operator: 'create',
+        target: 'table',
+        name: 'test_table',
+        columns: {
+          id: { type: 'int', primaryKey: true, autoIncrement: true }
+        }
+      })).sql;
+      expect(sql).to.be.equal(
+        'CREATE TABLE `test_table` ( `id` INT(11) NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
+      );
+    });
+
+    it('does not add a unique index when the only primary key column also sets uniqIndex', () => {
+      const sql = (new ManageSQLBuilder({
+        operator: 'create',
+        target: 'table',
+        name: 'test_table',
+        columns: {
+          id: { type: 'int', primaryKey: true, uniqIndex: true },
+          email: { type: 'varchar', length: 255, uniqIndex: true }
+        }
+      })).sql;
+      expect(sql).to.include('PRIMARY KEY (`id`)');
+      expect(sql).to.not.include('UNIQUE INDEX `id`');
+      expect(sql).to.include('UNIQUE INDEX `email` (`email` ASC) VISIBLE');
+    });
+
+    it('writes a composite primary key and a unique index for a member column that sets uniqIndex', () => {
+      const sql = (new ManageSQLBuilder({
+        operator: 'create',
+        target: 'table',
+        name: 'membership',
+        columns: {
+          account_id: { type: 'int', allowNull: false, primaryKey: true },
+          id: { type: 'int', primaryKey: true, autoIncrement: true, uniqIndex: true }
+        }
+      })).sql;
+      expect(sql).to.include('PRIMARY KEY (`account_id`, `id`)');
+      expect(sql).to.not.include('UNIQUE INDEX `account_id`');
+      expect(sql).to.include('UNIQUE INDEX `id` (`id` ASC) VISIBLE');
+    });
+
+    it('appends COLLATE only when collate is set', () => {
+      const withCollate = (new ManageSQLBuilder({
+        operator: 'create',
+        target: 'table',
+        name: 'test_table',
+        collate: 'utf8mb4_unicode_ci',
+        columns: { id: { type: 'int', primaryKey: true } }
+      })).sql;
+      expect(withCollate.endsWith('ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE utf8mb4_unicode_ci')).to.be.equal(true);
+
+      const otherCharset = (new ManageSQLBuilder({
+        operator: 'create',
+        target: 'table',
+        name: 'test_table',
+        charset: 'latin1',
+        columns: { id: { type: 'int', primaryKey: true } }
+      })).sql;
+      expect(otherCharset.endsWith('ENGINE=InnoDB DEFAULT CHARSET=latin1')).to.be.equal(true);
+      expect(otherCharset).to.not.include('COLLATE');
+
+      const charsetBypass = (new ManageSQLBuilder({
+        operator: 'create',
+        target: 'table',
+        name: 'test_table',
+        charset: 'utf8mb4 COLLATE utf8mb4_unicode_ci',
+        columns: { id: { type: 'int', primaryKey: true } }
+      })).sql;
+      expect(charsetBypass.endsWith('DEFAULT CHARSET=utf8mb4 COLLATE utf8mb4_unicode_ci')).to.be.equal(true);
+    });
+
+    it('writes column and table CHECK constraints', () => {
+      const sql = (new ManageSQLBuilder(membership())).sql;
+      expect(sql).to.be.equal(
+        'CREATE TABLE `membership` ( `account_id` INT(11) NOT NULL, `org_id` INT(11) NOT NULL, `role` VARCHAR(16) NOT NULL, PRIMARY KEY (`account_id`, `org_id`), CONSTRAINT `chk_membership_role` CHECK (`role` IN (\'admin\',\'user\')), CONSTRAINT `chk_membership_ids` CHECK (`account_id` <> `org_id`) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
+      );
+    });
+
+    it('rejects a CHECK name that is empty, too long, contains a backtick, or is duplicated', () => {
+      const build = (extra) => new ManageSQLBuilder({
+        operator: 'create',
+        target: 'table',
+        name: 't',
+        columns: { id: { type: 'int', primaryKey: true } },
+        ...extra
+      });
+      expect(() => build({ checks: [{ name: '', expr: '`id` > 0' }] }).sql)
+        .to.throw('CHECK constraint name is required.');
+      expect(() => build({ checks: [{ name: 'bad`name', expr: '`id` > 0' }] }).sql)
+        .to.throw('must not contain a backtick.');
+      expect(() => build({ checks: [{ name: 'n'.repeat(65), expr: '`id` > 0' }] }).sql)
+        .to.throw('exceeds 64 characters.');
+      expect(() => build({
+        columns: {
+          id: { type: 'int', primaryKey: true, check: { name: 'chk_same', expr: '`id` > 0' } }
+        },
+        checks: [{ name: 'chk_same', expr: '`id` < 10' }]
+      }).sql).to.throw('Duplicate CHECK constraint name "chk_same".');
+    });
+
+    it('tells the caller to name a CHECK constraint when the default name is too long', () => {
+      const table = 't'.repeat(30);
+      const column = 'c'.repeat(30);
+      expect(() => (new ManageSQLBuilder({
+        operator: 'create',
+        target: 'table',
+        name: table,
+        columns: { [column]: { type: 'int', check: '`c` > 0' } }
+      })).sql).to.throw('Specify check.name explicitly.');
+    });
+
+    it('rejects check on ALTER TABLE paths', () => {
+      expect(() => (new ManageSQLBuilder({
+        operator: 'create',
+        target: 'column',
+        table: 'test_table',
+        name: 'amount',
+        type: 'int',
+        check: '`amount` > 0'
+      })).sql).to.throw('CHECK constraints are only supported in createTable.');
+
+      expect(() => (new ManageSQLBuilder({
+        operator: 'change',
+        target: 'column',
+        tableName: 'test_table',
+        columnName: 'amount',
+        options: { type: 'int', check: '`amount` > 0' }
+      })).sql).to.throw('CHECK constraints are only supported in createTable.');
+    });
+  });
 });

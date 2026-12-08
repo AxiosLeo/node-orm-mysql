@@ -199,6 +199,46 @@ describe('migration test case', () => {
     });
   });
 
+  describe('createTable method', () => {
+    it('does not write back into the shared options or the column definitions', () => {
+      const queries = {};
+      const file = 'test_migration.js';
+      queries[file] = [];
+      const migrationObj = _initMigration(file, queries);
+      const columns = {
+        id: { type: 'int', primaryKey: true },
+        org_id: {
+          type: 'int',
+          references: { table: 'orgs', column: 'id' }
+        }
+      };
+      const options = {
+        collate: 'utf8mb4_unicode_ci',
+        checks: [{ name: 'chk_t_a_id', expr: '`id` > 0' }]
+      };
+      const columnsBefore = JSON.stringify(columns);
+      const optionsBefore = JSON.stringify(options);
+
+      migrationObj.createTable('t_a', columns, options);
+      migrationObj.createTable('t_b', {
+        id: { type: 'int', primaryKey: true },
+        other: { type: 'int' }
+      }, options);
+
+      expect(JSON.stringify(columns)).to.be.equal(columnsBefore);
+      expect(JSON.stringify(options)).to.be.equal(optionsBefore);
+      expect(queries[file][0].sql).to.include('CREATE TABLE `t_a`');
+      expect(queries[file][0].sql).to.include('`org_id`');
+      expect(queries[file][0].sql).to.not.include('`other`');
+      expect(queries[file][0].sql).to.include('COLLATE utf8mb4_unicode_ci');
+      expect(queries[file][1].sql).to.include('CREATE TABLE `t_b`');
+      expect(queries[file][1].sql).to.include('`other`');
+      expect(queries[file][1].sql).to.not.include('`org_id`');
+      expect(queries[file][1].sql).to.include('COLLATE utf8mb4_unicode_ci');
+      expect(queries[file][1].sql).to.include('CONSTRAINT `chk_t_a_id`');
+    });
+  });
+
   describe('raw method', () => {
     it('should add raw SQL to queries', () => {
       const queries = {};
